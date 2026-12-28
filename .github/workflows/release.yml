@@ -1,377 +1,127 @@
 name: "Release"
 
-# @see https://docs.github.com/en/actions/reference/workflow-syntax-for-github-actions#onpushpull_requestbranchestags
+# @see https://docs.github.com/en/actions/reference/workflow-syntax-for-github-actions#onpushpullrequestbranchestags
 on:
   push:
     branches:
-      - 'ubuntu20'
+      - 'ubuntu26'
 
 jobs:
-  envs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+            platform: linux/amd64
+            qemu: false
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            platform: linux/arm64
+            qemu: false
+          - runner: ubuntu-24.04
+            arch: armv7
+            platform: linux/arm/v7
+            qemu: true
+    runs-on: ${{ matrix.runner }}
     steps:
       ################################################################
       - name: Checkout repository
         uses: actions/checkout@v7
       ################################################################
-      - uses: dorny/paths-filter@v4
-        id: filter
-        with:
-          base: 'ubuntu20'
-          filters: |
-            base: 'Dockerfile.base'
-            base2:  ['Dockerfile.base', 'Dockerfile.base2']
-            base3:  ['Dockerfile.base', 'Dockerfile.base2', 'Dockerfile.base3']
-            base50: ['Dockerfile.base', 'Dockerfile.base2', 'Dockerfile.base3', 'Dockerfile.base50']
-            base51: ['Dockerfile.base', 'Dockerfile.base2', 'Dockerfile.base3', 'Dockerfile.base51']
-            base52: ['Dockerfile.base', 'Dockerfile.base2', 'Dockerfile.base3', 'Dockerfile.base52']
-            base53: ['Dockerfile.base', 'Dockerfile.base2', 'Dockerfile.base3', 'Dockerfile.base53']
-            base999999:  ['Dockerfile.base', 'Dockerfile.base2', 'Dockerfile.base3', 'Dockerfile.base50', 'Dockerfile.base51', 'Dockerfile.base52', 'Dockerfile.base53', 'Dockerfile.base999999']
-      ################################################################
-      # The github.ref is, for example, refs/tags/v5.0.145 or refs/tags/v5.0-r8
-      # Generate variables like:
-      #   SRS_TAG=v5.0-r8
-      #   SRS_TAG=v5.0.145
-      # @see https://docs.github.com/en/actions/reference/workflow-commands-for-github-actions#setting-an-environment-variable
-      - name: Generate varaiables
+      - name: Set up rootless Podman
         run: |
-          SRS_TAG=$(echo ${{ github.ref }}| awk -F '/' '{print $3}')
-          echo "SRS_TAG=$SRS_TAG" >> $GITHUB_ENV
-    # Map a step output to a job output, see https://docs.github.com/en/actions/using-jobs/defining-outputs-for-jobs
-    outputs:
-      base: ${{ steps.filter.outputs.base }}
-      base2: ${{ steps.filter.outputs.base2 }}
-      base3: ${{ steps.filter.outputs.base3 }}
-      base50: ${{ steps.filter.outputs.base50 }}
-      base51: ${{ steps.filter.outputs.base51 }}
-      base52: ${{ steps.filter.outputs.base52 }}
-      base53: ${{ steps.filter.outputs.base53 }}
-      base999999: ${{ steps.filter.outputs.base999999 }}
-      SRS_TAG: ${{ env.SRS_TAG }}
-    runs-on: ubuntu-22.04
+          if ! command -v podman >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y podman
+          fi
+          user="$(id -un)"
+          if ! grep -q "^${user}:" /etc/subuid; then
+            sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "${user}"
+          fi
+          podman system migrate
+          podman info --format '{{.Host.Security.Rootless}}' | grep -qx true
+      ################################################################
+      - name: Set up QEMU user emulation for armv7
+        if: matrix.qemu
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user-static binfmt-support
+          sudo systemctl restart systemd-binfmt
+          test -e /proc/sys/fs/binfmt_misc/qemu-arm
+      ################################################################
+      - name: Login to Docker Hub
+        id: login
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+        run: |
+          if [[ -n "${DOCKER_USERNAME}" && -n "${DOCKER_PASSWORD}" ]]; then
+            printf '%s' "${DOCKER_PASSWORD}" | podman login -u "${DOCKER_USERNAME}" --password-stdin docker.io
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Docker Hub credentials are not configured; image will not be pushed."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+      ################################################################
+      - name: Build image with rootless Podman
+        run: |
+          SRS_TAG=$(echo "${{ github.ref }}" | awk -F '/' '{print $3}')
+          image="localhost/ossrs/srs:${SRS_TAG}-${{ matrix.arch }}"
+          podman build --platform "${{ matrix.platform }}" --format docker --pull -t "${image}" .
+      ################################################################
+      - name: Push image to Docker Hub
+        if: steps.login.outputs.enabled == 'true'
+        run: |
+          SRS_TAG=$(echo "${{ github.ref }}" | awk -F '/' '{print $3}')
+          image="docker.io/ossrs/srs:${SRS_TAG}-${{ matrix.arch }}"
+          podman tag "localhost/ossrs/srs:${SRS_TAG}-${{ matrix.arch }}" "${image}"
+          podman push "${image}"
 
-  docker-base:
+  manifest:
+    if: ${{ github.repository_owner == 'ossrs' }}
     needs:
-      - envs
-    if: ${{ always() && needs.envs.outputs.base == 'true' }}
+      - build
+    runs-on: ubuntu-24.04
     steps:
       ################################################################
-      - name: Covert output to env
+      - name: Set up rootless Podman
         run: |
-          echo "SRS_TAG=${{ needs.envs.outputs.SRS_TAG }}" >> $GITHUB_ENV
+          if ! command -v podman >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y podman
+          fi
+          user="$(id -un)"
+          if ! grep -q "^${user}:" /etc/subuid; then
+            sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "${user}"
+          fi
+          podman system migrate
+          podman info --format '{{.Host.Security.Rootless}}' | grep -qx true
       ################################################################
-      - name: Checkout repository
-        uses: actions/checkout@v7
-      ################################################################
-      # See https://github.com/crazy-max/ghaction-docker-buildx#moved-to-docker-organization
-      # https://github.com/docker/setup-qemu-action
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-      # https://github.com/docker/setup-buildx-action
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-      ################################################################
-      - name: Login docker hub
-        uses: docker/login-action@v4
-        with:
-          username: "${{ secrets.DOCKER_USERNAME }}"
-          password: "${{ secrets.DOCKER_PASSWORD }}"
-      - name: Build and push to docker registry
+      - name: Login to Docker Hub
+        id: login
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
         run: |
-          docker buildx build --platform linux/arm/v7,linux/arm64/v8,linux/amd64 \
-            --output "type=image,push=true" \
-            -t ossrs/srs:${SRS_TAG}-base \
-            -f Dockerfile.base .
-    runs-on: ubuntu-22.04
-
-  docker-base2:
-    needs:
-      - docker-base
-      - envs
-    if: ${{ always() && needs.envs.outputs.base2 == 'true' }}
-    steps:
+          if [[ -n "${DOCKER_USERNAME}" && -n "${DOCKER_PASSWORD}" ]]; then
+            printf '%s' "${DOCKER_PASSWORD}" | podman login -u "${DOCKER_USERNAME}" --password-stdin docker.io
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Docker Hub credentials are not configured; manifest will not be pushed."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
       ################################################################
-      - name: Covert output to env
+      - name: Create and push multi-arch manifest with rootless Podman
+        if: steps.login.outputs.enabled == 'true'
         run: |
-          echo "SRS_TAG=${{ needs.envs.outputs.SRS_TAG }}" >> $GITHUB_ENV
-      ################################################################
-      - name: Checkout repository
-        uses: actions/checkout@v7
-      ################################################################
-      # See https://github.com/crazy-max/ghaction-docker-buildx#moved-to-docker-organization
-      # https://github.com/docker/setup-qemu-action
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-      # https://github.com/docker/setup-buildx-action
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-      ################################################################
-      - name: Login docker hub
-        uses: docker/login-action@v4
-        with:
-          username: "${{ secrets.DOCKER_USERNAME }}"
-          password: "${{ secrets.DOCKER_PASSWORD }}"
-      - name: Build and push to docker registry
-        run: |
-          docker buildx build --platform linux/arm/v7,linux/arm64/v8,linux/amd64 \
-            --output "type=image,push=true" \
-            -t ossrs/srs:${SRS_TAG}-base2 \
-            -f Dockerfile.base2 .
-    runs-on: ubuntu-22.04
-
-  docker-base3:
-    needs:
-      - docker-base2
-      - envs
-    if: ${{ always() && needs.envs.outputs.base3 == 'true' }}
-    steps:
-      ################################################################
-      - name: Covert output to env
-        run: |
-          echo "SRS_TAG=${{ needs.envs.outputs.SRS_TAG }}" >> $GITHUB_ENV
-      ################################################################
-      - name: Checkout repository
-        uses: actions/checkout@v7
-      ################################################################
-      # See https://github.com/crazy-max/ghaction-docker-buildx#moved-to-docker-organization
-      # https://github.com/docker/setup-qemu-action
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-      # https://github.com/docker/setup-buildx-action
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-      ################################################################
-      - name: Login docker hub
-        uses: docker/login-action@v4
-        with:
-          username: "${{ secrets.DOCKER_USERNAME }}"
-          password: "${{ secrets.DOCKER_PASSWORD }}"
-      - name: Build and push to docker registry
-        run: |
-          docker buildx build --platform linux/arm/v7,linux/arm64/v8,linux/amd64 \
-            --output "type=image,push=true" \
-            -t ossrs/srs:${SRS_TAG}-base3 \
-            -f Dockerfile.base3 .
-    runs-on: ubuntu-22.04
-
-  docker-base50:
-    needs:
-      - docker-base3
-      - envs
-    if: ${{ always() && needs.envs.outputs.base50 == 'true' }}
-    steps:
-      ################################################################
-      - name: Covert output to env
-        run: |
-          echo "SRS_TAG=${{ needs.envs.outputs.SRS_TAG }}" >> $GITHUB_ENV
-      ################################################################
-      - name: Checkout repository
-        uses: actions/checkout@v7
-      ################################################################
-      # See https://github.com/crazy-max/ghaction-docker-buildx#moved-to-docker-organization
-      # https://github.com/docker/setup-qemu-action
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-      # https://github.com/docker/setup-buildx-action
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-      ################################################################
-      - name: Login docker hub
-        uses: docker/login-action@v4
-        with:
-          username: "${{ secrets.DOCKER_USERNAME }}"
-          password: "${{ secrets.DOCKER_PASSWORD }}"
-      - name: Build and push to docker registry
-        run: |
-          docker buildx build --platform linux/arm/v7,linux/arm64/v8,linux/amd64 \
-            --output "type=image,push=true" \
-            -t ossrs/srs:${SRS_TAG}-base50 \
-            -f Dockerfile.base50 .
-    runs-on: ubuntu-22.04
-
-  docker-base51:
-    needs:
-      - docker-base3
-      - envs
-    if: ${{ always() && needs.envs.outputs.base51 == 'true' }}
-    steps:
-      ################################################################
-      - name: Covert output to env
-        run: |
-          echo "SRS_TAG=${{ needs.envs.outputs.SRS_TAG }}" >> $GITHUB_ENV
-      ################################################################
-      - name: Checkout repository
-        uses: actions/checkout@v7
-      ################################################################
-      # See https://github.com/crazy-max/ghaction-docker-buildx#moved-to-docker-organization
-      # https://github.com/docker/setup-qemu-action
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-      # https://github.com/docker/setup-buildx-action
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-      ################################################################
-      - name: Login docker hub
-        uses: docker/login-action@v4
-        with:
-          username: "${{ secrets.DOCKER_USERNAME }}"
-          password: "${{ secrets.DOCKER_PASSWORD }}"
-      - name: Build and push to docker registry
-        run: |
-          docker buildx build --platform linux/arm/v7,linux/arm64/v8,linux/amd64 \
-            --output "type=image,push=true" \
-            -t ossrs/srs:${SRS_TAG}-base51 \
-            -f Dockerfile.base51 .
-    runs-on: ubuntu-22.04
-
-  docker-base52:
-    needs:
-      - docker-base3
-      - envs
-    if: ${{ always() && needs.envs.outputs.base52 == 'true' }}
-    steps:
-      ################################################################
-      - name: Covert output to env
-        run: |
-          echo "SRS_TAG=${{ needs.envs.outputs.SRS_TAG }}" >> $GITHUB_ENV
-      ################################################################
-      - name: Checkout repository
-        uses: actions/checkout@v7
-      ################################################################
-      # See https://github.com/crazy-max/ghaction-docker-buildx#moved-to-docker-organization
-      # https://github.com/docker/setup-qemu-action
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-      # https://github.com/docker/setup-buildx-action
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-      ################################################################
-      - name: Login docker hub
-        uses: docker/login-action@v4
-        with:
-          username: "${{ secrets.DOCKER_USERNAME }}"
-          password: "${{ secrets.DOCKER_PASSWORD }}"
-      - name: Build and push to docker registry
-        run: |
-          docker buildx build --platform linux/arm/v7,linux/arm64/v8,linux/amd64 \
-            --output "type=image,push=true" \
-            -t ossrs/srs:${SRS_TAG}-base52 \
-            -f Dockerfile.base52 .
-    runs-on: ubuntu-22.04
-
-  docker-base53:
-    needs:
-      - docker-base3
-      - envs
-    if: ${{ always() && needs.envs.outputs.base53 == 'true' }}
-    steps:
-      ################################################################
-      - name: Covert output to env
-        run: |
-          echo "SRS_TAG=${{ needs.envs.outputs.SRS_TAG }}" >> $GITHUB_ENV
-      ################################################################
-      - name: Checkout repository
-        uses: actions/checkout@v7
-      ################################################################
-      # See https://github.com/crazy-max/ghaction-docker-buildx#moved-to-docker-organization
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-      # https://github.com/docker/setup-buildx-action
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-      ################################################################
-      - name: Login docker hub
-        uses: docker/login-action@v4
-        with:
-          username: "${{ secrets.DOCKER_USERNAME }}"
-          password: "${{ secrets.DOCKER_PASSWORD }}"
-      - name: Build and push to docker registry
-        run: |
-          docker buildx build --platform linux/arm/v7,linux/arm64/v8,linux/amd64 \
-            --output "type=image,push=true" \
-            -t ossrs/srs:${SRS_TAG}-base53 \
-            -f Dockerfile.base53 .
-    runs-on: ubuntu-22.04
-
-  docker-base999999:
-    needs:
-      - docker-base50
-      - docker-base51
-      - docker-base52
-      - docker-base53
-      - envs
-    if: ${{ always() && needs.envs.outputs.base999999 == 'true' }}
-    steps:
-      ################################################################
-      - name: Covert output to env
-        run: |
-          echo "SRS_TAG=${{ needs.envs.outputs.SRS_TAG }}" >> $GITHUB_ENV
-      ################################################################
-      - name: Checkout repository
-        uses: actions/checkout@v7
-      ################################################################
-      - name: Remove unnecessary files
-        run: |
-          df -h
-          echo ""
-          echo "After removed some unused files."
-          echo ""
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-            /usr/local/share/powershell /usr/share/swift /usr/lib/jvm
-          df -h
-      ################################################################
-      # See https://github.com/crazy-max/ghaction-docker-buildx#moved-to-docker-organization
-      # https://github.com/docker/setup-qemu-action
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-      # https://github.com/docker/setup-buildx-action
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-      ################################################################
-      - name: Login docker hub
-        uses: docker/login-action@v4
-        with:
-          username: "${{ secrets.DOCKER_USERNAME }}"
-          password: "${{ secrets.DOCKER_PASSWORD }}"
-      - name: Build and push to docker registry
-        run: |
-          docker buildx build --platform linux/arm/v7,linux/arm64/v8,linux/amd64 \
-            --output "type=image,push=true" \
-            -t ossrs/srs:${SRS_TAG}-base999999 \
-            -f Dockerfile.base999999 .
-    runs-on: ubuntu-22.04
-
-  docker-prod:
-    needs:
-      - envs
-      - docker-base999999
-    if: ${{ always() }}
-    steps:
-      ################################################################
-      - name: Covert output to env
-        run: |
-          echo "SRS_TAG=${{ needs.envs.outputs.SRS_TAG }}" >> $GITHUB_ENV
-          echo "SRS_TAG_DATE=${{ needs.envs.outputs.SRS_TAG }}-$(date +%y-%m-%d)" >> $GITHUB_ENV
-      ################################################################
-      - name: Checkout repository
-        uses: actions/checkout@v7
-      ################################################################
-      # See https://github.com/crazy-max/ghaction-docker-buildx#moved-to-docker-organization
-      # https://github.com/docker/setup-qemu-action
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-      # https://github.com/docker/setup-buildx-action
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-      ################################################################
-      - name: Login docker hub
-        uses: docker/login-action@v4
-        with:
-          username: "${{ secrets.DOCKER_USERNAME }}"
-          password: "${{ secrets.DOCKER_PASSWORD }}"
-      - name: Build and push to docker registry
-        run: |
-          docker buildx build --platform linux/arm/v7,linux/arm64/v8,linux/amd64 \
-            --output "type=image,push=true" \
-            -t ossrs/srs:$SRS_TAG \
-            -t ossrs/srs:$SRS_TAG_DATE .
-    runs-on: ubuntu-22.04
+          SRS_TAG=$(echo "${{ github.ref }}" | awk -F '/' '{print $3}')
+          manifest="docker.io/ossrs/srs:${SRS_TAG}"
+          podman manifest rm "${manifest}" 2>/dev/null || true
+          podman manifest create "${manifest}"
+          podman manifest add "${manifest}" "docker://docker.io/ossrs/srs:${SRS_TAG}-amd64"
+          podman manifest add "${manifest}" "docker://docker.io/ossrs/srs:${SRS_TAG}-arm64"
+          podman manifest add "${manifest}" "docker://docker.io/ossrs/srs:${SRS_TAG}-armv7"
+          podman manifest push --all "${manifest}" "docker://${manifest}"
+          printf '%s\n' "Pushed ${manifest} (amd64, arm64, armv7)"

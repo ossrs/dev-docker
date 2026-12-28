@@ -1,86 +1,87 @@
 ARG ARCH
-
-#------------------------------------------------------------------------------------
-#--------------------------build-----------------------------------------------------
-#------------------------------------------------------------------------------------
-# http://releases.ubuntu.com/focal/
-FROM ${ARCH}ossrs/srs:ubuntu20-base999999 AS build
-
-# Remove fontconfig tools.
-RUN rm -f /usr/local/bin/fc-*
-
-#------------------------------------------------------------------------------------
-#--------------------------dist------------------------------------------------------
-#------------------------------------------------------------------------------------
-# http://releases.ubuntu.com/focal/
-FROM ${ARCH}ubuntu:focal AS dist
+FROM ${ARCH}ubuntu:26.04
 
 ARG BUILDPLATFORM
 ARG TARGETPLATFORM
 ARG TARGETARCH
 ARG JOBS=2
-RUN echo "BUILDPLATFORM: $BUILDPLATFORM, TARGETPLATFORM: $TARGETPLATFORM, TARGETARCH: $TARGETARCH JOBS: $JOBS"
+RUN echo "BUILDPLATFORM: $BUILDPLATFORM, TARGETPLATFORM: $TARGETPLATFORM, TARGETARCH: $TARGETARCH, JOBS: $JOBS"
 
-WORKDIR /tmp/srs
-
-# Copy all FFmpeg versions and cmake and other tools in /usr/local.
-COPY --from=build /usr/local /usr/local
-# Note that the PATH has /usr/local/bin by default in ubuntu:focal.
-#ENV PATH=$PATH:/usr/local/bin
-
-# https://serverfault.com/questions/949991/how-to-install-tzdata-on-a-ubuntu-docker-image
+# https://serverfault.com/questions/949991/how-to-install-tzdata-on-an-ubuntu-docker-image
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Note that git is very important for codecov to discover the .codecov.yml
-RUN apt update && \
-    apt install -y aptitude gdb gcc g++ make patch unzip python \
-        autoconf automake libtool pkg-config liblzma-dev curl net-tools \
-        tcl
-
 # To use if in RUN, see https://github.com/moby/moby/issues/7281#issuecomment-389440503
-# Note that only exists issue like "/bin/sh: 1: [[: not found" for Ubuntu20, no such problem in CentOS7.
 SHELL ["/bin/bash", "-c"]
 
-# The cmake should be ready in base image. Use hash to clear cache for cmake,
-# see https://stackoverflow.com/a/46805870/17679565
-RUN hash -r && which cmake && cmake --version
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        curl gdb git gcc g++ make patch unzip perl python3 \
+        autoconf automake libtool pkg-config cmake tcl nasm \
+        libasan8 libopus-dev libmp3lame-dev libssl-dev golang-go net-tools \
+    && rm -rf /var/lib/apt/lists/*
 
-# For https://github.com/google/sanitizers
-RUN apt install -y libasan5
+# Build SRT 1.5.7 shared library and headers for developer tools such as srs-bench.
+ADD srt-1.5.7.tar.gz /tmp
+RUN cd /tmp/srt-1.5.7 && \
+    cmake -S . -B build \
+        -DCMAKE_INSTALL_PREFIX=/usr/local \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+        -DENABLE_APPS=OFF \
+        -DENABLE_TESTING=OFF \
+        -DENABLE_SHARED=ON \
+        -DENABLE_STATIC=OFF \
+        -DENABLE_CXX11=OFF \
+        -DUSE_OPENSSL_PC=ON && \
+    cmake --build build -j"${JOBS}" && \
+    cmake --install build && \
+    ldconfig && \
+    printf '#include <srt/srt.h>\nint main(void) { srt_startup(); srt_cleanup(); return 0; }\n' > /tmp/test_srt.c && \
+    gcc /tmp/test_srt.c -L/usr/local/lib -lsrt -lcrypto -o /tmp/test_srt && \
+    /tmp/test_srt && \
+    rm -f /tmp/test_srt /tmp/test_srt.c && \
+    mkdir -p /usr/local/share/doc/srt && \
+    cp LICENSE README.md /usr/local/share/doc/srt/ && \
+    cd / && rm -rf /tmp/srt-1.5.7
 
-# Install cherrypy for HTTP hooks.
-#ADD CherryPy-3.2.4.tar.gz2 /tmp
-#RUN cd /tmp/CherryPy-3.2.4 && python setup.py install
+# Build x264 from pinned stable commit b35605ac (0.165.3222).
+# x264 has no release tags; its stable branch is the release channel.
+ADD x264-b35605ac.tar.gz /tmp
+RUN cd /tmp/x264-b35605ace3ddf7c1a5d67a2eb553f034aef41d55 && \
+    ./configure --prefix=/usr/local --enable-shared --enable-pic --disable-cli \
+        --extra-cflags="-Wno-unused-function -Wno-discarded-qualifiers -Wno-dangling-pointer -Wno-array-bounds" && \
+    make -j"${JOBS}" && make install && \
+    mkdir -p /usr/local/share/doc/x264 && \
+    cp COPYING /usr/local/share/doc/x264/ && \
+    cd / && rm -rf /tmp/x264-b35605ace3ddf7c1a5d67a2eb553f034aef41d55
 
-# Install go, see https://go.dev/dl/
-ENV PATH=$PATH:/usr/local/go/bin
-RUN if [[ $TARGETARCH == 'amd64' ]]; then \
-      curl -L https://go.dev/dl/go1.21.13.linux-amd64.tar.gz |tar -xz -C /usr/local; \
-    fi
-RUN if [[ $TARGETARCH == 'arm64' ]]; then \
-      curl -L https://go.dev/dl/go1.21.13.linux-arm64.tar.gz |tar -xz -C /usr/local; \
-    fi
-# For linux/arm/v7, because ARMv6 is upwardly compatible with ARMv7.
-RUN if [[ $TARGETARCH == 'arm' ]]; then \
-      curl -L https://go.dev/dl/go1.21.13.linux-armv6l.tar.gz |tar -xz -C /usr/local; \
-    fi
-
-# For utest, the gtest. See https://github.com/google/googletest/releases/tag/release-1.11.0
-ADD googletest-release-1.11.0.tar.gz /usr/local
-RUN ln -sf /usr/local/googletest-release-1.11.0/googletest /usr/local/gtest
-
-# Install 32bits adapter for crossbuild.
-RUN if [[ $TARGETARCH != 'arm' && $TARGETARCH != 'arm64' ]]; then \
-        apt-get -y install lib32z1-dev; \
-    fi
-
-# For cross-build: https://github.com/ossrs/srs/wiki/v4_EN_SrsLinuxArm#ubuntu-cross-build-srs
-RUN if [[ $TARGETARCH != 'arm' && $TARGETARCH != 'arm64' ]]; then \
-        apt-get install -y gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf \
-            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu; \
-    fi
-
-# Update the mirror from aliyun, @see https://segmentfault.com/a/1190000022619136
-#ADD sources.list /etc/apt/sources.list
-#RUN apt-get update
-
+# Build FFmpeg 7.1.6 LTS shared libraries and CLI.
+# GPLv2+ via x264; no nonfree codecs (native AAC, no FDK).
+ADD ffmpeg-7.1.6.tar.gz /tmp
+RUN cd /tmp/ffmpeg-7.1.6 && \
+    sed -i -e 's/\$18/0x18/' -e 's/\$28/0x28/' -e 's/\$10/0x10/' libswscale/x86/yuv2yuvX.asm && \
+    export PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:${PKG_CONFIG_PATH:-} && \
+    ./configure \
+        --prefix=/usr/local \
+        --enable-shared \
+        --disable-static \
+        --disable-doc \
+        --disable-ffplay \
+        --disable-autodetect \
+        --enable-gpl \
+        --disable-nonfree \
+        --enable-libopus \
+        --enable-libx264 \
+        --enable-libmp3lame && \
+    printf '\nCFLAGS += -Wno-declaration-after-statement -Wno-format-truncation -Wno-stringop-overflow -Wno-array-bounds -Wno-array-parameter -Wno-deprecated-declarations -Wno-int-in-bool-context -Wno-unused-but-set-variable -Wno-unused-variable\n' >> ffbuild/config.mak && \
+    make -j"${JOBS}" && \
+    make install && \
+    mkdir -p /usr/local/share/doc/ffmpeg && \
+    cp LICENSE.md COPYING.GPLv2 COPYING.LGPLv2.1 /usr/local/share/doc/ffmpeg/ && \
+    cd / && rm -rf /tmp/ffmpeg-7.1.6 && \
+    ldconfig && \
+    ffmpeg -version | head -n 1 | grep -q 'ffmpeg version 7.1.6' && \
+    ffmpeg -L 2>/dev/null | grep 'GNU General Public License' >/dev/null && \
+    ! ffmpeg -L 2>/dev/null | grep 'nonfree parts compiled in' >/dev/null && \
+    ffmpeg -hide_banner -encoders 2>/dev/null | grep libx264 >/dev/null && \
+    ffmpeg -hide_banner -encoders 2>/dev/null | grep ' aac ' >/dev/null && \
+    ffprobe -version | head -n 1 | grep -q 'ffprobe version 7.1.6'
