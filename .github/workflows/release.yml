@@ -7,33 +7,98 @@ on:
       - 'ubuntu26'
 
 jobs:
-  docker-prod:
-    runs-on: ubuntu-22.04
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+            platform: linux/amd64
+            qemu: false
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            platform: linux/arm64
+            qemu: false
+          - runner: ubuntu-24.04
+            arch: armv7
+            platform: linux/arm/v7
+            qemu: true
+    runs-on: ${{ matrix.runner }}
     steps:
       ################################################################
       - name: Checkout repository
         uses: actions/checkout@v7
       ################################################################
-      - name: Remove unnecessary files
+      - name: Set up rootless Podman
         run: |
-          df -h
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-            /usr/local/share/powershell /usr/share/swift /usr/lib/jvm
-          df -h
+          if ! command -v podman >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y podman
+          fi
+          user="$(id -un)"
+          if ! grep -q "^${user}:" /etc/subuid; then
+            sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "${user}"
+          fi
+          podman system migrate
+          podman info --format '{{.Host.Security.Rootless}}' | grep -qx true
       ################################################################
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-      ################################################################
-      - name: Login docker hub
-        uses: docker/login-action@v4
-        with:
-          username: "${{ secrets.DOCKER_USERNAME }}"
-          password: "${{ secrets.DOCKER_PASSWORD }}"
-      - name: Build and push to docker registry
+      - name: Set up QEMU user emulation for armv7
+        if: matrix.qemu
         run: |
-          SRS_TAG=$(echo ${{ github.ref }}| awk -F '/' '{print $3}')
-          docker buildx build --platform linux/arm/v7,linux/arm64/v8,linux/amd64 \
-            --output "type=image,push=true" \
-            -t ossrs/srs:${SRS_TAG} .
+          sudo apt-get update
+          sudo apt-get install -y qemu-user-static binfmt-support
+          sudo systemctl restart systemd-binfmt
+          test -e /proc/sys/fs/binfmt_misc/qemu-arm
+      ################################################################
+      - name: Login to Docker Hub
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+        run: |
+          printf '%s' "${DOCKER_PASSWORD}" | podman login -u "${DOCKER_USERNAME}" --password-stdin docker.io
+      ################################################################
+      - name: Build and push image with rootless Podman
+        run: |
+          SRS_TAG=$(echo "${{ github.ref }}" | awk -F '/' '{print $3}')
+          image="docker.io/ossrs/srs:${SRS_TAG}-${{ matrix.arch }}"
+          podman build --platform "${{ matrix.platform }}" --format docker --pull -t "${image}" .
+          podman push "${image}"
+
+  manifest:
+    needs:
+      - build
+    runs-on: ubuntu-24.04
+    steps:
+      ################################################################
+      - name: Set up rootless Podman
+        run: |
+          if ! command -v podman >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y podman
+          fi
+          user="$(id -un)"
+          if ! grep -q "^${user}:" /etc/subuid; then
+            sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "${user}"
+          fi
+          podman system migrate
+          podman info --format '{{.Host.Security.Rootless}}' | grep -qx true
+      ################################################################
+      - name: Login to Docker Hub
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+        run: |
+          printf '%s' "${DOCKER_PASSWORD}" | podman login -u "${DOCKER_USERNAME}" --password-stdin docker.io
+      ################################################################
+      - name: Create and push multi-arch manifest with rootless Podman
+        run: |
+          SRS_TAG=$(echo "${{ github.ref }}" | awk -F '/' '{print $3}')
+          manifest="docker.io/ossrs/srs:${SRS_TAG}"
+          podman manifest rm "${manifest}" 2>/dev/null || true
+          podman manifest create "${manifest}"
+          podman manifest add "${manifest}" "docker://docker.io/ossrs/srs:${SRS_TAG}-amd64"
+          podman manifest add "${manifest}" "docker://docker.io/ossrs/srs:${SRS_TAG}-arm64"
+          podman manifest add "${manifest}" "docker://docker.io/ossrs/srs:${SRS_TAG}-armv7"
+          podman manifest push --all "${manifest}" "docker://${manifest}"
+          printf '%s\n' "Pushed ${manifest} (amd64, arm64, armv7)"
