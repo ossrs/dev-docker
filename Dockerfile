@@ -16,8 +16,32 @@ SHELL ["/bin/bash", "-c"]
 RUN apt-get update && apt-get install -y --no-install-recommends \
         curl gdb git gcc g++ make patch unzip perl python3 \
         autoconf automake libtool pkg-config cmake tcl nasm \
-        libasan8 libopus-dev libmp3lame-dev golang-go net-tools \
+        libasan8 libopus-dev libmp3lame-dev libssl-dev golang-go net-tools \
     && rm -rf /var/lib/apt/lists/*
+
+# Build SRT 1.5.7 shared library and headers for developer tools such as srs-bench.
+ADD srt-1.5.7.tar.gz /tmp
+RUN cd /tmp/srt-1.5.7 && \
+    cmake -S . -B build \
+        -DCMAKE_INSTALL_PREFIX=/usr/local \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+        -DENABLE_APPS=OFF \
+        -DENABLE_TESTING=OFF \
+        -DENABLE_SHARED=ON \
+        -DENABLE_STATIC=OFF \
+        -DENABLE_CXX11=OFF \
+        -DUSE_OPENSSL_PC=ON && \
+    cmake --build build -j"${JOBS}" && \
+    cmake --install build && \
+    ldconfig && \
+    printf '#include <srt/srt.h>\nint main(void) { srt_startup(); srt_cleanup(); return 0; }\n' > /tmp/test_srt.c && \
+    gcc /tmp/test_srt.c -L/usr/local/lib -lsrt -lcrypto -o /tmp/test_srt && \
+    /tmp/test_srt && \
+    rm -f /tmp/test_srt /tmp/test_srt.c && \
+    mkdir -p /usr/local/share/doc/srt && \
+    cp LICENSE README.md /usr/local/share/doc/srt/ && \
+    cd / && rm -rf /tmp/srt-1.5.7
 
 # Build x264 from pinned stable commit b35605ac (0.165.3222).
 # x264 has no release tags; its stable branch is the release channel.
