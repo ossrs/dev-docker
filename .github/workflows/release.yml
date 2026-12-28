@@ -52,20 +52,35 @@ jobs:
           test -e /proc/sys/fs/binfmt_misc/qemu-arm
       ################################################################
       - name: Login to Docker Hub
+        id: login
         env:
           DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
           DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
         run: |
-          printf '%s' "${DOCKER_PASSWORD}" | podman login -u "${DOCKER_USERNAME}" --password-stdin docker.io
+          if [[ -n "${DOCKER_USERNAME}" && -n "${DOCKER_PASSWORD}" ]]; then
+            printf '%s' "${DOCKER_PASSWORD}" | podman login -u "${DOCKER_USERNAME}" --password-stdin docker.io
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Docker Hub credentials are not configured; image will not be pushed."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
       ################################################################
-      - name: Build and push image with rootless Podman
+      - name: Build image with rootless Podman
+        run: |
+          SRS_TAG=$(echo "${{ github.ref }}" | awk -F '/' '{print $3}')
+          image="localhost/ossrs/srs:${SRS_TAG}-${{ matrix.arch }}"
+          podman build --platform "${{ matrix.platform }}" --format docker --pull -t "${image}" .
+      ################################################################
+      - name: Push image to Docker Hub
+        if: steps.login.outputs.enabled == 'true'
         run: |
           SRS_TAG=$(echo "${{ github.ref }}" | awk -F '/' '{print $3}')
           image="docker.io/ossrs/srs:${SRS_TAG}-${{ matrix.arch }}"
-          podman build --platform "${{ matrix.platform }}" --format docker --pull -t "${image}" .
+          podman tag "localhost/ossrs/srs:${SRS_TAG}-${{ matrix.arch }}" "${image}"
           podman push "${image}"
 
   manifest:
+    if: ${{ github.repository_owner == 'ossrs' }}
     needs:
       - build
     runs-on: ubuntu-24.04
@@ -85,13 +100,21 @@ jobs:
           podman info --format '{{.Host.Security.Rootless}}' | grep -qx true
       ################################################################
       - name: Login to Docker Hub
+        id: login
         env:
           DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
           DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
         run: |
-          printf '%s' "${DOCKER_PASSWORD}" | podman login -u "${DOCKER_USERNAME}" --password-stdin docker.io
+          if [[ -n "${DOCKER_USERNAME}" && -n "${DOCKER_PASSWORD}" ]]; then
+            printf '%s' "${DOCKER_PASSWORD}" | podman login -u "${DOCKER_USERNAME}" --password-stdin docker.io
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Docker Hub credentials are not configured; manifest will not be pushed."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
       ################################################################
       - name: Create and push multi-arch manifest with rootless Podman
+        if: steps.login.outputs.enabled == 'true'
         run: |
           SRS_TAG=$(echo "${{ github.ref }}" | awk -F '/' '{print $3}')
           manifest="docker.io/ossrs/srs:${SRS_TAG}"
