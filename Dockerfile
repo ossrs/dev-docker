@@ -23,7 +23,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # x264 has no release tags; its stable branch is the release channel.
 ADD x264-b35605ac.tar.gz /tmp
 RUN cd /tmp/x264-b35605ace3ddf7c1a5d67a2eb553f034aef41d55 && \
-    ./configure --prefix=/usr/local --enable-shared --enable-pic --disable-cli && \
+    ./configure --prefix=/usr/local --enable-shared --enable-pic --disable-cli \
+        --extra-cflags="-Wno-unused-function -Wno-discarded-qualifiers -Wno-dangling-pointer -Wno-array-bounds" && \
     make -j"${JOBS}" && make install && \
     mkdir -p /usr/local/share/doc/x264 && \
     cp COPYING /usr/local/share/doc/x264/ && \
@@ -33,6 +34,7 @@ RUN cd /tmp/x264-b35605ace3ddf7c1a5d67a2eb553f034aef41d55 && \
 # GPLv2+ via x264; no nonfree codecs (native AAC, no FDK).
 ADD ffmpeg-7.1.6.tar.gz /tmp
 RUN cd /tmp/ffmpeg-7.1.6 && \
+    sed -i -e 's/\$18/0x18/' -e 's/\$28/0x28/' -e 's/\$10/0x10/' libswscale/x86/yuv2yuvX.asm && \
     export PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:${PKG_CONFIG_PATH:-} && \
     ./configure \
         --prefix=/usr/local \
@@ -46,6 +48,7 @@ RUN cd /tmp/ffmpeg-7.1.6 && \
         --enable-libopus \
         --enable-libx264 \
         --enable-libmp3lame && \
+    printf '\nCFLAGS += -Wno-declaration-after-statement -Wno-format-truncation -Wno-stringop-overflow -Wno-array-bounds -Wno-array-parameter -Wno-deprecated-declarations -Wno-int-in-bool-context -Wno-unused-but-set-variable -Wno-unused-variable\n' >> ffbuild/config.mak && \
     make -j"${JOBS}" && \
     make install && \
     mkdir -p /usr/local/share/doc/ffmpeg && \
