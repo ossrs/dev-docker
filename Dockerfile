@@ -14,7 +14,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 SHELL ["/bin/bash", "-c"]
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates curl gdb git gcc g++ make patch unzip perl python3 \
+        curl gdb git gcc g++ make patch unzip perl python3 \
         autoconf automake libtool pkg-config cmake tcl nasm \
         libasan8 libopus-dev libmp3lame-dev golang-go net-tools \
     && rm -rf /var/lib/apt/lists/*
